@@ -1,0 +1,11 @@
+{
+  "requested_orders": 300,
+  "created": 300,
+  "riders": 100,
+  "assigned": 300,
+  "delivered": 300,
+  "errors": [],
+  "elapsed_seconds": 22.85,
+  "assignment_latency_p50_seconds": 0.841,
+  "assignment_latency_p95_seconds": 5.722
+}
