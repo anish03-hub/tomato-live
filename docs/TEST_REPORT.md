@@ -26,3 +26,7 @@ These are local results, not a production availability or throughput guarantee. 
 ## PostgreSQL migration verification
 
 All 19 original tests passed after the migration. The additional opt-in Neon PostgreSQL test passed in 61.77 seconds from the local machine: concurrent idempotency, signed payment replay, GiST candidate search, reservation capacity, concurrent duplicate accepts, location/ETA, cancellation release, and persistence across a fresh application pool. The earlier 300-order benchmark was local SQLite, not a Neon or Render throughput claim.
+
+## First Render Free load test
+
+The initial deployment created 300 orders and assigned/delivered 285 with 100 riders. No simulator errors or double assignments were reported, but elapsed time was 243.66 seconds (p50 assignment 13.083s, p95 22.096s). This did not meet the two-minute target. Database write pipelining and a bounded 10-second actor cache were subsequently added; this initial benchmark must not be presented as a passing performance result. Raw report: render-simulation-300.json.
