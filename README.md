@@ -2,7 +2,7 @@
 
 A backend for paid food orders, asynchronous nearest-rider dispatch, capacity-safe offers, and live delivery tracking. FastAPI serves the API and SSE gateway; a background worker consumes a durable SQL queue. The free deployment uses Neon PostgreSQL with a GiST spatial index; SQLite WAL/R*Tree remains available for local development.
 
-**API docs:** `/docs` · **OpenAPI:** `/openapi.json` · **Health:** `/health`
+**Live API:** https://tomato-live-gbtn.onrender.com · **API docs:** https://tomato-live-gbtn.onrender.com/docs · **OpenAPI:** `/openapi.json` · **Health:** `/health`
 
 This repository includes the implementation, concurrency tests, a live HTTP simulator, Docker configuration, and a Render Blueprint. Source: https://github.com/anish03-hub/tomato-live. A public live URL is added only after deployment is verified.
 
@@ -198,3 +198,5 @@ Render Free sleeps after 15 minutes without inbound traffic. During sleep the wo
 ## AI usage log
 
 This project was developed with OpenAI Codex assistance from the supplied brief: architecture, implementation, tests, simulator, and documentation were AI-assisted. Automated tests and live local checks are recorded in `docs/TEST_REPORT.md`. The support provider integration has mocked tests; live provider verification requires a configured key. Review the code and walkthrough before an interview. No claim is made that the submitter independently wrote every line; make any required authorship declaration truthfully under the organizer's rules.
+
+Actor identity/role lookups are cached for up to 10 seconds per process to reduce repeated database reads. JWT signature and expiration are still checked on every request.
