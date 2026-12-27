@@ -7,10 +7,10 @@ flowchart LR
     C[Customer / Restaurant / Rider] --> A[FastAPI HTTP API]
     P[Mock payment provider] --> H[Raw-body signature verifier]
     H --> A
-    A --> D[(SQLite WAL: actors, orders, offers)]
+    A --> D[(Neon PostgreSQL: actors, orders, offers)]
     A --> Q[(Durable dispatch_jobs queue)]
     Q --> W[Async dispatch worker]
-    W --> G[(Rider R*Tree spatial index)]
+    W --> G[(Rider GiST spatial index)]
     W --> D
     D --> E[(Transactional order event log)]
     E --> S[SSE gateway]
@@ -20,7 +20,7 @@ flowchart LR
     L[Optional OpenAI tool orchestrator] <--> T
 ```
 
-One ASGI process runs clear HTTP, worker, payment, tracking, and support modules. The worker is an independent asyncio task; all synchronous database operations run on worker threads. The HTTP `READY` path only records a job. No dispatch search runs inside an HTTP handler.
+Render Free runs one ASGI process connected to Neon Free PostgreSQL. SQLite is an optional local development backend. One ASGI process runs clear HTTP, worker, payment, tracking, and support modules. The worker is an independent asyncio task; all synchronous database operations run on worker threads. The HTTP `READY` path only records a job. No dispatch search runs inside an HTTP handler.
 
 ## Data model
 
@@ -28,7 +28,7 @@ One ASGI process runs clear HTTP, worker, payment, tracking, and support modules
 |---|---|
 | `actors` | UUID identity, customer/restaurant/rider/admin role, optional unique email and password hash; restaurant coordinates |
 | `riders` | Stable numeric spatial key, actor FK, capacity, active load, reserved slots, current coordinates, server freshness, last client timestamp |
-| `rider_geo` | SQLite R*Tree index over rider coordinates, maintained transactionally by insert/update triggers |
+| `riders.location` / `rider_geo` | PostgreSQL generated point with a GiST index; SQLite uses a trigger-maintained R*Tree |
 | `orders` | Owner, restaurant, items, integer total, pickup/dropoff, legal status enum, payment flag, assigned rider FK, timestamps/target |
 | `idempotency` | Unique `(customer_id,key)`, canonical request hash and order FK |
 | `dispatch_jobs` | One durable work item per order; due time and attempts; indexed due queue |
@@ -41,7 +41,7 @@ Foreign keys, status checks, offer uniqueness, and `CHECK(load >= 0 AND reserved
 
 ## Why double assignment cannot happen
 
-Every state-changing operation acquires `BEGIN IMMEDIATE` on the same SQLite database. SQLite serializes writers across threads and processes. WAL permits readers while a writer holds its transaction. Offer creation checks readiness, assignment absence, existing pending offers, location freshness, and capacity under this lock.
+Every state-changing PostgreSQL transaction acquires the same transaction-scoped advisory write lock. This serializes all reservation-changing writes across API threads and processes, and PostgreSQL releases the lock on commit, rollback, or disconnect. Local SQLite uses `BEGIN IMMEDIATE` for the equivalent guarantee. Readers use MVCC; coherent tracking snapshots use repeatable-read transactions. Offer creation checks readiness, assignment absence, existing pending offers, location freshness, and capacity under this lock.
 
 The transaction increments a rider's `reserved`, creates one pending offer, and reschedules the queue entry to the expiry time. Reservations consume capacity immediately: a capacity-two rider can have two offers, two active deliveries, or one of each. An outstanding offer cannot promise the same slot to another order.
 
@@ -64,11 +64,11 @@ The database constraint is the final capacity guard, even if a future code path 
 
 ## Spatial queries and location scaling
 
-Each ping overwrites one small rider row rather than appending an unlimited GPS history. A trigger updates the R*Tree index in the same transaction. Nearest-rider search intersects a latitude/longitude bounding box, filters stale/full riders, computes exact Haversine distances over candidates, and chooses the nearest within the configured radius. Longitude searches split at the dateline. Near the poles the longitude window widens conservatively.
+Each ping overwrites one small rider row rather than appending an unlimited GPS history. PostgreSQL maintains a generated `POINT(lng,lat)` column and GiST index in the same transaction. Local SQLite instead updates an R*Tree via triggers. Nearest-rider search intersects a latitude/longitude bounding box, filters stale/full riders, computes exact Haversine distances over candidates, and chooses the nearest within the configured radius. Longitude searches split at the dateline. Near the poles the longitude window widens conservatively.
 
-At 100 riders pinging every five seconds, ingestion is about 20 updates/second, plus at most `capacity` event writes per active rider. The existing benchmark exercises the evaluation-sized workload; it does not establish a sustained 50,000-order/day SLA. A single SQLite writer and per-subscriber event polling are explicit limits. Dense rider clusters also increase the candidates sorted per dispatch. Worker transactions process at most 50 due jobs per tick to bound write-lock time.
+At 100 riders pinging every five seconds, ingestion is about 20 updates/second, plus at most `capacity` event writes per active rider. The existing benchmark exercises the evaluation-sized workload; it does not establish a sustained 50,000-order/day SLA. A serialized write coordinator and per-subscriber event polling are explicit limits. Dense rider clusters also increase the candidates sorted per dispatch. Worker transactions process at most five due jobs per PostgreSQL tick (50 for local SQLite) to bound write-lock time and prevent long network round trips consuming offer lifetimes.
 
-Six-hour event retention is cleaned in batches every minute. A city-scale deployment would need larger storage, event compaction/partitioning and bounded administrative queries. SQLite file pages are reused after deletion but files do not automatically shrink. Monitor disk use and back up with the SQLite backup API; copying just the main `.db` file while WAL is active can lose committed writes.
+Six-hour event retention is cleaned in batches about once per minute while active and on idle wakeups. A city-scale deployment would need larger storage, event compaction/partitioning and bounded administrative queries. Monitor Neon storage usage and export PostgreSQL backups with `pg_dump`. The supplied SQLite backup helper applies only to local SQLite mode.
 
 ## ETA and support grounding
 
@@ -83,15 +83,17 @@ The support API first enforces order ownership, then binds both permitted tools 
 - Money uses validated integers. Payment verification signs exact raw bytes with constant-time digest comparison and a bounded timestamp window.
 - Tokens are sent in headers, never tracking URLs. Coordinates are only visible to order participants/admins. No request-body/authorization logging.
 - Login/signup/eval are rate-limited per direct client IP; support is limited per actor. A trusted proxy must be configured explicitly before using forwarded IP headers. This is not a distributed anti-abuse system.
-- `/health` reports database connectivity and worker freshness. `/api/admin/metrics` exposes dispatch queue lag and online-rider count.
-- Deploy one replica on one persistent local disk. Do not point independent replicas at copied databases or a network filesystem and assume these transaction guarantees still apply.
+- `/health` reports cached worker liveness, including an explicit idle state. It does not issue periodic database queries that would keep Neon compute awake. `/api/admin/metrics` exposes dispatch queue lag and online-rider count.
+- Deploy one Render Free process with the shared Neon connection URL. Successful POST requests wake an idle worker immediately. The durable queue is scanned at startup; idle workers also rescan every 10 minutes. Multi-process deployments need an external wakeup mechanism to preserve prompt dispatch across instances.
 - No real refunds, menu catalog, route optimization, external push notifications, or high availability are implemented. The mock evaluation secret and public eval actors are evaluation-only facilities.
 
 ## Trade-offs and a growth path
 
-Choosing SQLite/R*Tree and a durable SQL queue avoids a Redis-versus-SQL distributed transaction problem and makes evaluation reproducible with one service. It trades away horizontal writes and independent queue infrastructure. Reader polling is easy to replay after restart but is less efficient than pub/sub for thousands of simultaneous subscribers.
+Choosing Neon PostgreSQL and a durable SQL queue preserves orders across Render restarts without paying for a disk. The shared advisory write coordinator keeps the capacity proof straightforward but serializes writes; it is not a claim of horizontally scalable throughput. Readers and PostgreSQL connections are pooled. SQLite remains a useful dependency-free local test mode.
 
-For sustained city-scale operation, migrate authoritative order/capacity/offer transactions to Postgres, use PostGIS or Redis GEO for candidate discovery, and retain authoritative capacity checks in SQL. Use row locks and a transactional outbox to publish durable queue and tracking updates to a broker. Location caches may be eventually consistent; assignment and capacity must stay transactional. Partition events and measure load on the actual hosting tier before selecting a throughput target.
+For sustained city-scale operation, replace the coarse write coordinator with carefully ordered per-order/per-rider row locks, retain the capacity constraints, and introduce a transactional outbox and broker. Add efficient tracking pub/sub and partition retained events. Re-run race and load tests after changing the locking scheme.
+
+Free-tier constraints are operationally significant: Render can sleep after inactivity, so dispatch is paused until an incoming request wakes the service. Neon can suspend compute or restrict access when quotas are exhausted. An idle worker pauses for up to 10 minutes to reduce unnecessary database use; successful POST requests wake it in-process. Paid always-on hosting would be needed for an uninterrupted service guarantee, but the chosen deployment remains free-only at the user's request.
 
 ## Walkthrough map
 

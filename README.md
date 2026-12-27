@@ -1,10 +1,10 @@
 # Tomato Live
 
-A backend for paid food orders, asynchronous nearest-rider dispatch, capacity-safe offers, and live delivery tracking. FastAPI serves the API and SSE gateway; a background worker consumes a durable SQL queue. SQLite WAL and an R*Tree spatial index keep this deployment self-contained.
+A backend for paid food orders, asynchronous nearest-rider dispatch, capacity-safe offers, and live delivery tracking. FastAPI serves the API and SSE gateway; a background worker consumes a durable SQL queue. The free deployment uses Neon PostgreSQL with a GiST spatial index; SQLite WAL/R*Tree remains available for local development.
 
 **API docs:** `/docs` · **OpenAPI:** `/openapi.json` · **Health:** `/health`
 
-This repository includes the implementation, concurrency tests, a live HTTP simulator, Docker configuration, and a Render Blueprint. Publication and a public live URL are separate deployment steps; no public deployment is claimed until verified.
+This repository includes the implementation, concurrency tests, a live HTTP simulator, Docker configuration, and a Render Blueprint. Source: https://github.com/anish03-hub/tomato-live. A public live URL is added only after deployment is verified.
 
 ## Run locally
 
@@ -26,7 +26,7 @@ Alternatively, after configuring `.env`:
 docker compose up --build
 ```
 
-The named Docker volume persists the database across restarts. Keep a stable JWT secret across restarts. Development without an explicit secret generates an ephemeral secret; production refuses to start without a configured secret. All dependencies are locked in `uv.lock`.
+For local SQLite mode, the named Docker volume persists the database across restarts. For deployment, set `DATABASE_URL` to your Neon connection URL; all state then lives in PostgreSQL. Keep a stable JWT secret across restarts. Development without an explicit secret generates an ephemeral secret; production refuses to start without both a configured JWT secret and PostgreSQL `DATABASE_URL`. All dependencies are locked in `uv.lock`.
 
 ## Test logins and evaluator bootstrap
 
@@ -101,7 +101,7 @@ PLACED ── payment confirmed + restaurant acceptance ──> ACCEPTED
 
 Payment confirmation sets `paid=true`; it does **not** automatically represent restaurant acceptance. The restaurant must then post `ACCEPTED`. Customers may cancel `PLACED` or `ACCEPTED`; restaurants/admins may also cancel `READY`. No one may cancel after pickup. Repeating a permitted transition to the current state is idempotent. Mock cancellation releases capacity but does not implement a real refund provider.
 
-`READY` commits the status and a dispatch job in one transaction. HTTP never searches for or offers a rider. The worker polls every 250 ms, selects the nearest fresh rider within 5 km, reserves a capacity slot, and issues a 30-second offer. No available rider means a retry after one second. A rejected-by-timeout rider is excluded from that order for 90 seconds from offer creation so other riders get a turn; afterward, they may be offered it again.
+`READY` commits the status and a dispatch job in one transaction. HTTP never searches for or offers a rider. While deliveries are active, the worker polls every 250 ms, selects the nearest fresh rider within 5 km, reserves a capacity slot, and issues a 30-second offer. No available rider means a retry after one second. With no dispatch jobs or assigned deliveries, the worker pauses for up to 10 minutes; successful POST requests wake it immediately. Render must run one API process for these local wakeups. A rejected-by-timeout rider is excluded from that order for 90 seconds from offer creation so other riders get a turn; afterward, they may be offered it again.
 
 Accepting an offer atomically consumes its reservation, assigns the order, and increments active load. Expired offers return `409`, including when the expiry sweeper has not run yet. Repeating an already successful acceptance returns the same assignment. Cancellation and delivery free slots exactly once. A rider can carry two orders when capacity is two; route optimization is not implemented.
 
@@ -140,7 +140,7 @@ Each event uses `id`, `event`, and JSON `data` fields. Types are `snapshot`, `pa
 
 Use `fetch()` streaming in browser clients to send the Bearer header; native `EventSource` cannot set arbitrary authorization headers. Tokens are never put into query strings. Cross-origin browser access is not enabled by default; configure an explicit allowed origin when adding a separate frontend.
 
-Locations are stored as one current row per rider with an R*Tree index maintained by database triggers. Out-of-order client timestamps are ignored and cannot keep a rider online. A server-received ping updates `last_seen`; silence for 60 seconds excludes a rider from dispatch and invalidates pending offers. Already-picked-up orders keep their rider, since silence does not prove the food can safely be reassigned.
+Locations are stored as one current row per rider. PostgreSQL maintains a generated `POINT` column with a GiST index; local SQLite uses an R*Tree maintained by triggers. Out-of-order client timestamps are ignored and cannot keep a rider online. A server-received ping updates `last_seen`; silence for 60 seconds excludes a rider from dispatch and invalidates pending offers. Already-picked-up orders keep their rider, since silence does not prove the food can safely be reassigned.
 
 ETA uses current rider distance to pickup plus delivery (or direct distance to delivery after pickup), a 1.3 road factor, 18 km/h average speed, and handling/extra-stop allowance. It updates on each location ping. Offline riders and orders without assignments have `eta_seconds: null`; completed deliveries have `0`. It is an estimate, not a traffic-aware routing promise. `promised_at` is a 45-minute target from order creation.
 
@@ -160,6 +160,8 @@ Ops reasons include payment pending, restaurant acceptance/preparation, dispatch
 uv run ruff check app scripts tests
 uv run ruff format --check app scripts tests
 uv run pytest -q
+# Optional: real PostgreSQL tests against an isolated project, with DATABASE_URL configured
+RUN_POSTGRES_TESTS=true uv run pytest -q tests/test_postgres.py
 
 # Start the API first with ENABLE_EVAL=true, then:
 uv run python scripts/simulate.py
@@ -176,7 +178,7 @@ See [test evidence](docs/TEST_REPORT.md) and [architecture / interview walkthrou
 |---|---|
 | M1 | JWT roles, ownership checks, validation, password hashing, consistent errors |
 | M2 | Legal transitions, payment gate, transactional idempotency and cancellation |
-| M3 | Indexed current-location writes; R*Tree bounded search plus Haversine distance; 60-second offline cutoff |
+| M3 | Indexed current-location writes; GiST (Postgres) / R*Tree (SQLite) bounded search plus Haversine distance; 60-second offline cutoff |
 | M4 | Durable async queue, nearest rider, 30-second offers, transactional slot reservations |
 | M5 | Authenticated SSE, durable replay, updated ETA, offline notification |
 | M6 | Raw-body HMAC, timestamp bound, durable event deduplication, exact amount check |
@@ -187,7 +189,11 @@ See [test evidence](docs/TEST_REPORT.md) and [architecture / interview walkthrou
 
 ## Deploy to Render
 
-See [DEPLOYMENT.md](DEPLOYMENT.md). The included `render.yaml` defines one Docker web service with one persistent disk and an independent JWT secret. Render persistent disks require a paid service; verify the final price in your account before creating resources. This is intentionally a single-host deployment, not a horizontally scalable/high-availability system. Keep the service and disk funded and active through **31 January** and confirm the live link from an unauthenticated/incognito browser.
+See [DEPLOYMENT.md](DEPLOYMENT.md). The included `render.yaml` defines one **Render Free** Docker service in Singapore, with **no paid disk**, and uses a **Neon Free** PostgreSQL database through the secret `DATABASE_URL`. Do not paste database credentials into source files or commit them.
+
+Render Free sleeps after 15 minutes without inbound traffic. During sleep the worker is stopped, and the next request has a cold start. Persisted orders and jobs survive because they are in Neon. Neon also has free compute/storage/transfer quotas. This deployment is suitable for a zero-cost demonstration but does **not** guarantee uninterrupted dispatch or immediate responses through 31 January. See [Render Free limitations](https://render.com/docs/free) and [Neon Free quotas](https://neon.com/docs/introduction/plans).
+
+`/health` reports process/worker liveness using the latest worker result; idle health checks do not repeatedly query Neon. Authenticated API requests still verify the database connection. CI includes an isolated PostgreSQL service as well as local SQLite and real HTTP/SSE tests.
 
 ## AI usage log
 
