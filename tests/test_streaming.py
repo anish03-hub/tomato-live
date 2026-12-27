@@ -21,6 +21,7 @@ def live_server(tmp_path):
     env = {
         **os.environ,
         "DATABASE_PATH": str(tmp_path / "live.db"),
+        "DATABASE_URL": "",
         "ENABLE_EVAL": "true",
         "WORKER_ENABLED": "true",
         "JWT_SECRET": secrets.token_urlsafe(48),
