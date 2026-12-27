@@ -31,12 +31,19 @@ def nearest_rider(conn, order, settings, now):
         ranges = [(lng - dlng, 180), (-180, lng + dlng - 360)]
     candidates = {}
     for low, high in ranges:
+        if getattr(conn, "dialect", "sqlite") == "postgres":
+            spatial_sql = "SELECT r.* FROM riders r WHERE r.location <@ box(point(?,?),point(?,?))"
+            bounds = (low, lat - dlat, high, lat + dlat)
+        else:
+            spatial_sql = """SELECT r.* FROM rider_geo g JOIN riders r ON r.spatial_id=g.spatial_id
+              WHERE g.min_lat<=? AND g.max_lat>=? AND g.min_lng<=? AND g.max_lng>=?"""
+            bounds = (lat + dlat, lat - dlat, high, low)
         rows = conn.execute(
-            """SELECT r.* FROM rider_geo g JOIN riders r ON r.spatial_id=g.spatial_id
-          WHERE g.min_lat<=? AND g.max_lat>=? AND g.min_lng<=? AND g.max_lng>=?
+            spatial_sql
+            + """
           AND r.last_seen>? AND r.load+r.reserved<r.capacity
           AND NOT EXISTS(SELECT 1 FROM offers o WHERE o.order_id=? AND o.rider_id=r.id AND o.created_at>?)""",
-            (lat + dlat, lat - dlat, high, low, now - settings.rider_offline_seconds, order["id"], now - 90),
+            (*bounds, now - settings.rider_offline_seconds, order["id"], now - 90),
         ).fetchall()
         candidates.update({r["id"]: r for r in rows})
     ranked = [(distance_km(lat, lng, r["lat"], r["lng"]), r["id"]) for r in candidates.values()]
@@ -63,7 +70,8 @@ def dispatch_once(db, settings, now=None):
             ).fetchall():
                 emit(conn, order["id"], "rider_offline", settings, now)
         jobs = conn.execute(
-            "SELECT * FROM dispatch_jobs WHERE run_at<=? ORDER BY run_at,order_id LIMIT 50", (now,)
+            "SELECT * FROM dispatch_jobs WHERE run_at<=? ORDER BY run_at,order_id LIMIT ?",
+            (now, 5 if db.postgres else 50),
         ).fetchall()
         for job in jobs:
             order = get_order(conn, job["order_id"])
@@ -91,7 +99,11 @@ def dispatch_once(db, settings, now=None):
                     "UPDATE dispatch_jobs SET run_at=?,attempts=attempts+1 WHERE order_id=?",
                     (now + 1, order["id"]),
                 )
-    return len(jobs)
+        active = conn.execute("""SELECT EXISTS(SELECT 1 FROM dispatch_jobs)
+            OR EXISTS(SELECT 1 FROM orders WHERE rider_id IS NOT NULL AND status IN ('READY','PICKED_UP'))""").fetchone()[
+            0
+        ]
+    return bool(active)
 
 
 def accept_offer(db, settings, actor, rider_id, offer_id):
@@ -167,13 +179,17 @@ def ingest_location(db, settings, actor, rider_id, body):
         return {"accepted": True, "last_seen": now, "online": True}
 
 
-async def worker_loop(db, settings, stop, health):
+async def worker_loop(db, settings, stop, health, wake):
     last_cleanup = 0
     while not stop.is_set():
+        wake.clear()
+        delay = 1
         try:
-            await asyncio.to_thread(dispatch_once, db, settings)
+            active = await asyncio.to_thread(dispatch_once, db, settings)
             health["last_tick"] = time.time()
             health["error"] = False
+            health["idle"] = not active
+            delay = 0.25 if active else settings.worker_idle_seconds
             if time.time() - last_cleanup > 60:
                 await asyncio.to_thread(cleanup, db, settings)
                 last_cleanup = time.time()
@@ -181,7 +197,7 @@ async def worker_loop(db, settings, stop, health):
             health["error"] = True
             logger.exception("Dispatch worker tick failed; durable jobs will retry")
         try:
-            await asyncio.wait_for(stop.wait(), timeout=0.25)
+            await asyncio.wait_for(wake.wait(), timeout=delay)
         except TimeoutError:
             pass
 
@@ -192,4 +208,4 @@ def cleanup(db, settings):
             "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE created_at<? LIMIT 5000)",
             (time.time() - settings.event_retention_seconds,),
         )
-        conn.execute("DELETE FROM rate_limits WHERE window<?", (int(time.time() // 60) - 2,))
+        conn.execute('DELETE FROM rate_limits WHERE "window"<?', (int(time.time() // 60) - 2,))

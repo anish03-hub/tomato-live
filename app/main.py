@@ -2,7 +2,6 @@ import asyncio
 import hmac
 import json
 import logging
-import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -14,7 +13,7 @@ from starlette.exceptions import HTTPException
 
 from app import auth, dispatch, orders, payments, support, tracking
 from app.config import Settings
-from app.db import Database
+from app.db import DATABASE_ERRORS, Database
 from app.errors import APIError
 from app.models import (
     CreateOrder,
@@ -37,7 +36,8 @@ def rate_limit(db, key, limit):
     with db.transaction() as conn:
         conn.execute(
             """INSERT INTO rate_limits VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET
-                     count=CASE WHEN window=excluded.window THEN count+1 ELSE 1 END,window=excluded.window""",
+                     count=CASE WHEN rate_limits."window"=excluded."window" THEN rate_limits.count+1 ELSE 1 END,
+                     "window"=excluded."window" """,
             (key, window),
         )
         count = conn.execute("SELECT count FROM rate_limits WHERE key=?", (key,)).fetchone()[0]
@@ -47,7 +47,7 @@ def rate_limit(db, key, limit):
 
 def create_app(settings: Settings | None = None):
     settings = settings or Settings.from_env()
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, settings.database_url)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -55,7 +55,9 @@ def create_app(settings: Settings | None = None):
         auth.bootstrap_admin(db, settings)
         stop = asyncio.Event()
         task = (
-            asyncio.create_task(dispatch.worker_loop(db, settings, stop, app.state.worker_health))
+            asyncio.create_task(
+                dispatch.worker_loop(db, settings, stop, app.state.worker_health, app.state.dispatch_wake)
+            )
             if settings.worker_enabled
             else None
         )
@@ -63,8 +65,10 @@ def create_app(settings: Settings | None = None):
             yield
         finally:
             stop.set()
+            app.state.dispatch_wake.set()
             if task:
                 await task
+            db.close()
 
     app = FastAPI(
         title="Tomato Live",
@@ -77,7 +81,8 @@ def create_app(settings: Settings | None = None):
     )
     app.state.settings = settings
     app.state.db = db
-    app.state.worker_health = {"last_tick": None, "error": False}
+    app.state.worker_health = {"last_tick": None, "error": False, "idle": False}
+    app.state.dispatch_wake = asyncio.Event()
 
     def error_response(request, status, code, message, details=None):
         return JSONResponse(
@@ -107,6 +112,8 @@ def create_app(settings: Settings | None = None):
                         raise APIError(413, "body_too_large", "Request body exceeds 64 KiB")
                 request._body = bytes(raw)
             response = await call_next(request)
+            if request.method == "POST" and response.status_code < 400:
+                app.state.dispatch_wake.set()
         except APIError as exc:
             response = error_response(request, exc.status, exc.code, exc.message)
         except Exception:
@@ -130,10 +137,12 @@ def create_app(settings: Settings | None = None):
     async def http_error(request, exc):
         return error_response(request, exc.status_code, "http_error", str(exc.detail))
 
-    @app.exception_handler(sqlite3.OperationalError)
     async def database_error(request, exc):
         logger.error("Database unavailable request_id=%s", request.state.request_id)
         return error_response(request, 503, "database_unavailable", "Service temporarily unavailable; retry")
+
+    for database_exception in DATABASE_ERRORS:
+        app.add_exception_handler(database_exception, database_error)
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def home():
@@ -149,15 +158,15 @@ def create_app(settings: Settings | None = None):
         <p>Transactional order dispatch and live delivery tracking. Durable jobs, capacity-safe rider offers,
         signed payment events, and grounded order support.</p><a href="/docs">Explore the API →</a>
         <a class="secondary" href="/health">Service health</a>
-        <footer>FastAPI · SQLite WAL + R*Tree · Server-Sent Events</footer></main></html>"""
+        <footer>FastAPI · Transactional dispatch · Server-Sent Events</footer></main></html>"""
 
     @app.get("/health", tags=["Operations"])
     def health():
-        with db.read() as conn:
-            conn.execute("SELECT 1").fetchone()
         worker = app.state.worker_health
         healthy = not settings.worker_enabled or (
-            worker["last_tick"] is not None and time.time() - worker["last_tick"] < 15 and not worker["error"]
+            worker["last_tick"] is not None
+            and (worker["idle"] or time.time() - worker["last_tick"] < 30)
+            and not worker["error"]
         )
         return JSONResponse(
             {

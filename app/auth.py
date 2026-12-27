@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import secrets
-import sqlite3
 import time
 import uuid
 
@@ -9,6 +8,7 @@ import jwt
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.db import INTEGRITY_ERRORS
 from app.errors import APIError
 
 bearer = HTTPBearer(auto_error=False)
@@ -111,7 +111,7 @@ def register(db, settings, credentials):
             actor = create_actor(
                 conn, "customer", 0, 0, email=credentials.email.lower(), hashed_password=hashed
             )
-    except sqlite3.IntegrityError:
+    except INTEGRITY_ERRORS:
         raise APIError(409, "email_exists", "This email is already registered") from None
     return {**actor, "token": token_for(actor, settings)}
 
