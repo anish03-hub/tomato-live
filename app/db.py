@@ -165,10 +165,13 @@ class Database:
         if self.postgres:
             with self.pool.connection() as conn, conn.transaction():
                 # Transaction-scoped coordinator preserves invariants across API threads.
-                conn.execute("SET LOCAL lock_timeout = '15s'")
-                conn.execute("SET LOCAL statement_timeout = '30s'")
-                conn.execute("SELECT pg_advisory_xact_lock(742019001)")
-                yield PostgresConnection(conn)
+                conn.execute(
+                    "SET LOCAL lock_timeout = '15s'; SET LOCAL statement_timeout = '30s'; "
+                    "SELECT pg_advisory_xact_lock(742019001)"
+                )
+                # Buffer consecutive writes in one network flush. Reads synchronize the pipeline.
+                with conn.pipeline():
+                    yield PostgresConnection(conn)
             return
         with self.read() as conn:
             conn.execute("BEGIN IMMEDIATE")

@@ -50,8 +50,17 @@ def authenticate(request: Request, credentials: HTTPAuthorizationCredentials | N
         )
     except jwt.PyJWTError:
         raise APIError(401, "unauthorized", "Invalid or expired token") from None
-    with request.app.state.db.read() as conn:
-        actor = conn.execute("SELECT id,role FROM actors WHERE id=?", (claims["sub"],)).fetchone()
+    cache = request.app.state.actor_cache
+    cached = cache.get(claims["sub"])
+    if cached and cached[0] > time.monotonic():
+        actor = cached[1]
+    else:
+        with request.app.state.db.read() as conn:
+            actor = conn.execute("SELECT id,role FROM actors WHERE id=?", (claims["sub"],)).fetchone()
+        if actor:
+            if len(cache) >= 10000:
+                cache.clear()
+            cache[claims["sub"]] = (time.monotonic() + 10, dict(actor))
     if not actor or actor["role"] != claims["role"]:
         raise APIError(401, "unauthorized", "Actor no longer exists or role changed")
     return {**dict(actor), "token_exp": claims["exp"]}

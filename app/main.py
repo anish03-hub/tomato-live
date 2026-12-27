@@ -81,6 +81,7 @@ def create_app(settings: Settings | None = None):
     )
     app.state.settings = settings
     app.state.db = db
+    app.state.actor_cache = {}
     app.state.worker_health = {"last_tick": None, "error": False, "idle": False}
     app.state.dispatch_wake = asyncio.Event()
 
