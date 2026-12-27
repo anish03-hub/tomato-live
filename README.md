@@ -4,7 +4,7 @@ A backend for paid food orders, asynchronous nearest-rider dispatch, capacity-sa
 
 **Live API:** https://tomato-live-gbtn.onrender.com · **API docs:** https://tomato-live-gbtn.onrender.com/docs · **OpenAPI:** `/openapi.json` · **Health:** `/health`
 
-This repository includes the implementation, concurrency tests, a live HTTP simulator, Docker configuration, and a Render Blueprint. Source: https://github.com/anish03-hub/tomato-live. A public live URL is added only after deployment is verified.
+This repository includes the implementation, concurrency tests, a live HTTP simulator, Docker configuration, and a Render Blueprint. Source: https://github.com/anish03-hub/tomato-live.
 
 ## Run locally
 
